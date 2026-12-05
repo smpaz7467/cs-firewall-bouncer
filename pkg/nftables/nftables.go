@@ -20,6 +20,9 @@ import (
 const (
 	chunkSize      = 200
 	defaultTimeout = "4h"
+	// refreshSlack keeps a decision that outlasts the element by only a few seconds (the same
+	// decision streamed again, clock jitter) from causing a re-add.
+	refreshSlack = time.Minute
 )
 
 type nft struct {
@@ -65,19 +68,6 @@ func (n *nft) Init() error {
 func (n *nft) Add(decision *models.Decision) error {
 	n.decisionsToAdd = append(n.decisionsToAdd, decision)
 	return nil
-}
-
-func (n *nft) getBannedState() (map[string]struct{}, error) {
-	banned := make(map[string]struct{})
-	if err := n.v4.setBanned(banned); err != nil {
-		return nil, err
-	}
-
-	if err := n.v6.setBanned(banned); err != nil {
-		return nil, err
-	}
-
-	return banned, nil
 }
 
 func (n *nft) reset() {
@@ -169,9 +159,41 @@ func (n *nft) createSetAndRuleForOrigin(ctx *nftContext, origin string) error {
 	return nil
 }
 
+// shouldAdd reports whether a decision lasting t must be written for ip, and whether that write
+// refreshes an IP the sets already hold. An IP already held is written again only when the new
+// decision outlasts every element holding it; permanent (no-timeout) elements are never touched.
+// A plain add of an existing element updates its timeout on Linux 6.12+, and in another origin's
+// set it creates the element there, so no delete is needed and the IP is never unenforced.
+func shouldAdd(lifetimes map[string]elemLifetime, ip net.IP, t time.Duration) (bool, bool) {
+	cur, ok := lifetimes[ip.String()]
+
+	switch {
+	case !ok:
+		return true, false
+	case cur.permanent:
+		log.Debugf("not adding %s: a permanent element already bans it", ip)
+		return false, false
+	case t <= 0 || t <= cur.remaining+refreshSlack:
+		log.Debugf("not adding %s: already banned for %s, the new decision lasts %s", ip, cur.remaining, t)
+		return false, false
+	}
+
+	log.Debugf("refreshing %s: banned for %s, the new decision lasts %s", ip, cur.remaining, t)
+
+	return true, true
+}
+
 func (n *nft) commitAddedDecisions() error {
-	banned, err := n.getBannedState()
-	if err != nil {
+	// An IP that is already in a set is only skipped when the kernel will enforce it at least as
+	// long as the new decision. Skipping it unconditionally (upstream v0.0.38) never extends the
+	// element's timeout, so the IP silently drops out of every set when the older, shorter
+	// element expires while LAPI still holds the longer decision (cs-firewall-bouncer#243, #509).
+	lifetimes := make(map[string]elemLifetime)
+	if err := n.v4.setLifetimes(lifetimes); err != nil {
+		return fmt.Errorf("failed to get current state: %w", err)
+	}
+
+	if err := n.v6.setLifetimes(lifetimes); err != nil {
 		return fmt.Errorf("failed to get current state: %w", err)
 	}
 
@@ -180,14 +202,21 @@ func (n *nft) commitAddedDecisions() error {
 
 	n.decisionsToAdd = normalizedDecisions(n.decisionsToAdd)
 
+	refreshed := 0
+
 	for _, decision := range n.decisionsToAdd {
 		ip := net.ParseIP(*decision.Value)
-		if _, ok := banned[ip.String()]; ok {
-			log.Debugf("not adding %s since it's already in the set", ip)
+
+		t, _ := time.ParseDuration(*decision.Duration)
+
+		add, refresh := shouldAdd(lifetimes, ip, t)
+		if !add {
 			continue
 		}
 
-		t, _ := time.ParseDuration(*decision.Duration)
+		if refresh {
+			refreshed++
+		}
 
 		origin := *decision.Origin
 
@@ -246,7 +275,15 @@ func (n *nft) commitAddedDecisions() error {
 		return err
 	}
 
-	return n.v6.addElements(ip6)
+	if err := n.v6.addElements(ip6); err != nil {
+		return err
+	}
+
+	if refreshed > 0 {
+		log.Infof("%d banned IPs re-added with a longer timeout", refreshed)
+	}
+
+	return nil
 }
 
 func (n *nft) Commit() error {

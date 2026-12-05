@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -110,26 +111,6 @@ func NewNFTV6Context(config *cfg.BouncerConfig) *nftContext {
 	return ret
 }
 
-// setBanned retrieves the list of banned IPs from the nftables set and adds them to the banned map.
-func (c *nftContext) setBanned(banned map[string]struct{}) error {
-	if c.conn == nil {
-		return nil
-	}
-
-	for _, set := range c.sets {
-		elements, err := c.conn.GetSetElements(set)
-		if err != nil {
-			return err
-		}
-
-		for i := range elements {
-			banned[net.IP(elements[i].Key).String()] = struct{}{}
-		}
-	}
-
-	return nil
-}
-
 // setMembership adds every IP held by one of this context's sets to members, with the set(s) holding it.
 func (c *nftContext) setMembership(members map[string][]*nftables.Set) error {
 	if c.conn == nil {
@@ -145,6 +126,43 @@ func (c *nftContext) setMembership(members map[string][]*nftables.Set) error {
 		for i := range elements {
 			ip := net.IP(elements[i].Key).String()
 			members[ip] = append(members[ip], set)
+		}
+	}
+
+	return nil
+}
+
+// elemLifetime is how long the kernel will still enforce one IP, across all sets of a context.
+type elemLifetime struct {
+	permanent bool          // at least one element carries no timeout
+	remaining time.Duration // longest remaining timeout among the timed elements
+}
+
+// setLifetimes records, for every IP held by one of this context's sets, the longest time the
+// kernel will still enforce it.
+func (c *nftContext) setLifetimes(state map[string]elemLifetime) error {
+	if c.conn == nil {
+		return nil
+	}
+
+	for _, set := range c.sets {
+		elements, err := c.conn.GetSetElements(set)
+		if err != nil {
+			return err
+		}
+
+		for i := range elements {
+			ip := net.IP(elements[i].Key).String()
+			cur := state[ip]
+
+			switch {
+			case elements[i].Timeout == 0 && elements[i].Expires == 0:
+				cur.permanent = true
+			case elements[i].Expires > cur.remaining:
+				cur.remaining = elements[i].Expires
+			}
+
+			state[ip] = cur
 		}
 	}
 
