@@ -86,52 +86,51 @@ func (n *nft) reset() {
 }
 
 func (n *nft) commitDeletedDecisions() error {
-	banned, err := n.getBannedState()
-	if err != nil {
+	// Map every banned IP to the set(s) that actually hold it, so each element is deleted only
+	// from its own (origin) set. Deleting from every set made almost every netlink transaction
+	// fail with ENOENT and stalled the bouncer for minutes (cs-firewall-bouncer#520).
+	members := make(map[string][]*nftables.Set)
+	if err := n.v4.setMembership(members); err != nil {
 		return fmt.Errorf("failed to get current state: %w", err)
 	}
 
-	ip4 := []nftables.SetElement{}
-	ip6 := []nftables.SetElement{}
+	if err := n.v6.setMembership(members); err != nil {
+		return fmt.Errorf("failed to get current state: %w", err)
+	}
+
+	ip4 := make(map[*nftables.Set][]nftables.SetElement)
+	ip6 := make(map[*nftables.Set][]nftables.SetElement)
 
 	n.decisionsToDelete = normalizedDecisions(n.decisionsToDelete)
 
 	for _, decision := range n.decisionsToDelete {
 		ip := net.ParseIP(*decision.Value)
-		if _, ok := banned[ip.String()]; !ok {
+
+		sets, ok := members[ip.String()]
+		if !ok {
 			log.Debugf("not deleting %s since it's not in the set", ip)
 			continue
 		}
 
-		if strings.Contains(ip.String(), ":") {
-			if n.v6.conn != nil {
-				log.Tracef("adding %s to buffer", ip)
+		for _, set := range sets {
+			log.Tracef("adding %s to buffer for set %s", ip, set.Name)
 
-				ip6 = append(ip6, nftables.SetElement{Key: ip.To16()})
+			if strings.Contains(ip.String(), ":") {
+				ip6[set] = append(ip6[set], nftables.SetElement{Key: ip.To16()})
+			} else {
+				ip4[set] = append(ip4[set], nftables.SetElement{Key: ip.To4()})
 			}
-
-			continue
-		}
-
-		if n.v4.conn != nil {
-			log.Tracef("adding %s to buffer", ip)
-
-			ip4 = append(ip4, nftables.SetElement{Key: ip.To4()})
 		}
 	}
 
-	if len(ip4) > 0 {
-		log.Debugf("removing %d ip%s elements from set", len(ip4), n.v4.version)
-
-		if err := n.v4.deleteElements(ip4); err != nil {
+	for set, els := range ip4 {
+		if err := n.v4.deleteElements(set, els); err != nil {
 			return err
 		}
 	}
 
-	if len(ip6) > 0 {
-		log.Debugf("removing %d ip%s elements from set", len(ip6), n.v6.version)
-
-		if err := n.v6.deleteElements(ip6); err != nil {
+	for set, els := range ip6 {
+		if err := n.v6.deleteElements(set, els); err != nil {
 			return err
 		}
 	}

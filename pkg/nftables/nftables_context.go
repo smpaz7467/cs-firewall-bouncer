@@ -3,6 +3,7 @@
 package nftables
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -123,6 +124,27 @@ func (c *nftContext) setBanned(banned map[string]struct{}) error {
 
 		for i := range elements {
 			banned[net.IP(elements[i].Key).String()] = struct{}{}
+		}
+	}
+
+	return nil
+}
+
+// setMembership adds every IP held by one of this context's sets to members, with the set(s) holding it.
+func (c *nftContext) setMembership(members map[string][]*nftables.Set) error {
+	if c.conn == nil {
+		return nil
+	}
+
+	for _, set := range c.sets {
+		elements, err := c.conn.GetSetElements(set)
+		if err != nil {
+			return err
+		}
+
+		for i := range elements {
+			ip := net.IP(elements[i].Key).String()
+			members[ip] = append(members[ip], set)
 		}
 	}
 
@@ -345,44 +367,51 @@ func (c *nftContext) createRule(chain *nftables.Chain, set *nftables.Set,
 	return r, nil
 }
 
-func (c *nftContext) deleteElementChunk(els []nftables.SetElement) error {
-	// FIXME: only delete IPs from the set they are in
-	// But this could lead to strange behavior if we have duplicate decisions with different origins
-	for _, set := range c.sets {
-		log.Debugf("removing %d ip%s elements from set %s", len(els), c.version, set.Name)
+// deleteElementChunk removes els from one set. If the chunk is rejected (typically ENOENT: an
+// element's kernel timeout fired between the membership read and the delete), it is retried one
+// element at a time in the same set only, and a missing element is not an error.
+func (c *nftContext) deleteElementChunk(set *nftables.Set, els []nftables.SetElement) error {
+	log.Debugf("removing %d ip%s elements from set %s", len(els), c.version, set.Name)
 
-		if err := c.conn.SetDeleteElements(set, els); err != nil {
-			return fmt.Errorf("failed to remove ip%s elements from set: %w", c.version, err)
+	if err := c.conn.SetDeleteElements(set, els); err != nil {
+		return fmt.Errorf("failed to remove ip%s elements from set: %w", c.version, err)
+	}
+
+	err := c.conn.Flush()
+	if err == nil {
+		return nil
+	}
+
+	if len(els) == 1 {
+		if errors.Is(err, unix.ENOENT) {
+			log.Debugf("deleting %s from set %s: already gone", reprIP(els[0].Key), set.Name)
+		} else {
+			log.Warnf("deleting %s from set %s, failed to flush: %s", reprIP(els[0].Key), set.Name, err)
 		}
 
-		if err := c.conn.Flush(); err != nil {
-			if len(els) == 1 {
-				log.Debugf("deleting %s, failed to flush: %s", reprIP(els[0].Key), err)
-				continue
-			}
+		return nil
+	}
 
-			log.Debugf("failed to flush chunk of %d elements, will retry each one: %s", len(els), err)
+	log.Debugf("failed to flush chunk of %d elements in set %s, will retry each one: %s", len(els), set.Name, err)
 
-			for i := range els {
-				if err := c.deleteElementChunk([]nftables.SetElement{els[i]}); err != nil {
-					return err
-				}
-			}
+	for i := range els {
+		if err := c.deleteElementChunk(set, els[i:i+1]); err != nil {
+			return err
 		}
 	}
 
 	return nil
 }
 
-func (c *nftContext) deleteElements(els []nftables.SetElement) error {
+func (c *nftContext) deleteElements(set *nftables.Set, els []nftables.SetElement) error {
 	if len(els) <= chunkSize {
-		return c.deleteElementChunk(els)
+		return c.deleteElementChunk(set, els)
 	}
 
 	log.Debugf("splitting %d elements into chunks of %d", len(els), chunkSize)
 
 	for _, chunk := range slicetools.Chunks(els, chunkSize) {
-		if err := c.deleteElementChunk(chunk); err != nil {
+		if err := c.deleteElementChunk(set, chunk); err != nil {
 			return err
 		}
 	}
