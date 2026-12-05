@@ -1,0 +1,25 @@
+# Test-only config for stream_e2e.sh; the API key is a placeholder for the mock LAPI.
+mode: nftables
+update_frequency: 2s
+log_mode: stdout
+log_level: info
+api_url: http://127.0.0.1:8080/
+api_key: mock-lapi-placeholder
+deny_action: DROP
+supported_decisions_types:
+  - ban
+blacklists_ipv4: crowdsec-blacklists
+blacklists_ipv6: crowdsec6-blacklists
+nftables:
+  ipv4:
+    enabled: true
+    set-only: false
+    table: crowdsec
+    chain: crowdsec-chain
+    priority: -10
+  ipv6:
+    enabled: false
+nftables_hooks:
+  - input
+prometheus:
+  enabled: false
