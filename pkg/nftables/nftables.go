@@ -34,9 +34,12 @@ type nft struct {
 	DenyLog           bool
 	DenyLogPrefix     string
 	Hooks             []string
+	skippedRanges     int
 }
 
 func NewNFTables(config *cfg.BouncerConfig) (*nft, error) {
+	registerRangeMetrics()
+
 	ret := &nft{
 		v4:            NewNFTV4Context(config),
 		v6:            NewNFTV6Context(config),
@@ -66,13 +69,30 @@ func (n *nft) Init() error {
 }
 
 func (n *nft) Add(decision *models.Decision) error {
+	value, ipType, ok := singleAddress(decision)
+	if !ok {
+		log.Debugf("not adding range %s (%s): nftables sets hold single addresses", *decision.Value, *decision.Origin)
+		skippedRangeDecisions.WithLabelValues(*decision.Origin, ipType).Inc()
+
+		n.skippedRanges++
+
+		return nil
+	}
+
+	*decision.Value = value
 	n.decisionsToAdd = append(n.decisionsToAdd, decision)
+
 	return nil
 }
 
 func (n *nft) reset() {
+	if n.skippedRanges > 0 {
+		log.Infof("%d range decisions skipped: nftables sets hold single addresses, so these ranges are not enforced", n.skippedRanges)
+	}
+
 	n.decisionsToAdd = make([]*models.Decision, 0)
 	n.decisionsToDelete = make([]*models.Decision, 0)
+	n.skippedRanges = 0
 }
 
 func (n *nft) commitDeletedDecisions() error {
@@ -313,7 +333,6 @@ func normalizedDecisions(decisions []*models.Decision) []*models.Decision {
 			t, _ = time.ParseDuration(defaultTimeout)
 		}
 
-		*d.Value = strings.Split(*d.Value, "/")[0]
 		if longest, ok := vals[*d.Value]; !ok || t > longest.duration {
 			vals[*d.Value] = tmpDecisions{
 				duration: t,
@@ -341,7 +360,16 @@ func normalizedDecisions(decisions []*models.Decision) []*models.Decision {
 }
 
 func (n *nft) Delete(decision *models.Decision) error {
+	value, _, ok := singleAddress(decision)
+	if !ok {
+		// Never added (see Add), so there is nothing to delete. Deleting the network address
+		// would remove an unrelated single-IP ban.
+		return nil
+	}
+
+	*decision.Value = value
 	n.decisionsToDelete = append(n.decisionsToDelete, decision)
+
 	return nil
 }
 

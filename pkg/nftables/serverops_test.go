@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
+
 	"github.com/crowdsecurity/crowdsec/pkg/models"
 
 	"github.com/crowdsecurity/cs-firewall-bouncer/pkg/cfg"
@@ -222,5 +224,78 @@ func TestServeropsPermanentUntouched(t *testing.T) {
 
 	if _, ok := soSet(t, soVoip)["10.4.0.1"]; ok {
 		t.Fatal("permanent 10.4.0.1 was copied into a list set")
+	}
+}
+
+// TestServeropsRanges: a range is neither cut down to its network address nor reported as
+// enforced; a full-length prefix is a single address; deleting a range leaves single-IP bans alone.
+func TestServeropsRanges(t *testing.T) {
+	n := soBackend(t)
+
+	const imp = "crowdsec-blacklists-cscli-import"
+
+	before := soCounter(t, "cscli-import", "ipv4")
+
+	soApply(t, n, []*models.Decision{
+		soDec("10.3.0.0/24", "Range", "cscli-import", "feed:spamhaus-drop", "24h"),
+		soDec("10.3.1.5/32", "Range", "cscli-import", "feed:spamhaus-drop", "24h"),
+		soDec("10.3.2.0", "Ip", "cscli-import", "feed:spamhaus-drop", "24h"),
+	}, nil)
+
+	got := soSet(t, imp)
+	if _, ok := got["10.3.0.0"]; ok {
+		t.Fatal("range 10.3.0.0/24 was cut down to its network address")
+	}
+
+	if _, ok := got["10.3.1.5"]; !ok {
+		t.Fatal("10.3.1.5/32 was not added as a single address")
+	}
+
+	if d := soCounter(t, "cscli-import", "ipv4") - before; d != 1 {
+		t.Fatalf("skipped-range counter grew by %v, want 1", d)
+	}
+
+	// Deleting a range whose network address is also a single-IP ban must not lift that ban.
+	soApply(t, n, nil, []*models.Decision{soDec("10.3.2.0/24", "Range", "cscli-import", "feed:spamhaus-drop", "-1s")})
+
+	if _, ok := soSet(t, imp)["10.3.2.0"]; !ok {
+		t.Fatal("deleting range 10.3.2.0/24 removed the single-IP ban on 10.3.2.0")
+	}
+
+	soApply(t, n, nil, []*models.Decision{soDec("10.3.1.5/32", "Range", "cscli-import", "feed:spamhaus-drop", "-1s")})
+
+	if _, ok := soSet(t, imp)["10.3.1.5"]; ok {
+		t.Fatal("deleting 10.3.1.5/32 left the element in place")
+	}
+}
+
+func soCounter(t *testing.T, origin, ipType string) float64 {
+	t.Helper()
+
+	m := &dto.Metric{}
+	if err := skippedRangeDecisions.WithLabelValues(origin, ipType).Write(m); err != nil {
+		t.Fatal(err)
+	}
+
+	return m.GetCounter().GetValue()
+}
+
+// TestServeropsSingleAddress covers the range classifier without the kernel.
+func TestServeropsSingleAddress(t *testing.T) {
+	for _, tc := range []struct {
+		in, want, ipType string
+		single           bool
+	}{
+		{"192.0.2.1", "192.0.2.1", "", true},
+		{"192.0.2.1/32", "192.0.2.1", "ipv4", true},
+		{"192.0.2.0/24", "", "ipv4", false},
+		{"2001:db8::1/128", "2001:db8::1", "ipv6", true},
+		{"2001:db8::/32", "", "ipv6", false},
+		{"not-a-prefix/x", "", "invalid", false},
+	} {
+		got, ipType, single := singleAddress(soDec(tc.in, "Range", "x", "y", "1h"))
+		if got != tc.want || ipType != tc.ipType || single != tc.single {
+			t.Errorf("singleAddress(%q) = %q %q %t, want %q %q %t", tc.in, got, ipType, single, tc.want, tc.ipType, tc.single)
+		}
 	}
 }
