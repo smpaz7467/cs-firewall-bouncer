@@ -14,12 +14,15 @@ v0.0.38 plus the commits below, one fix per commit.
 | nftables: delete each element only from the set(s) holding it | Each delete batch tried to delete every IP from every origin set. Almost every netlink transaction then failed with ENOENT and was retried in smaller chunks, so a large expiry batch stalled the bouncer for 11-12 minutes, with no new bans applied meanwhile. | [#520](https://github.com/crowdsecurity/cs-firewall-bouncer/issues/520) (open, no maintainer reply) |
 | nftables: extend an element's timeout when a longer decision arrives | Any IP already in a set was skipped, so a list refresh never extended the kernel timeout. The element expired while LAPI still held a live 24 h decision. On 2026-12-05 our hosts held about half of each list. | [#243](https://github.com/crowdsecurity/cs-firewall-bouncer/issues/243), [#509](https://github.com/crowdsecurity/cs-firewall-bouncer/issues/509); approach from PR [#521](https://github.com/crowdsecurity/cs-firewall-bouncer/pull/521) (open) |
 | nftables: skip range decisions instead of banning only the network address | The sets hold single addresses, and a CIDR decision was cut to its network address, so a /16 blocked one address. Ranges are now skipped, logged, and counted in `fw_bouncer_serverops_skipped_range_decisions_total`, so nothing looks blocked when it is not. | [#396](https://github.com/crowdsecurity/cs-firewall-bouncer/issues/396), [#412](https://github.com/crowdsecurity/cs-firewall-bouncer/issues/412); a full fix needs interval sets, as in PR [#523](https://github.com/crowdsecurity/cs-firewall-bouncer/pull/523) |
+| nftables: re-arm an element even when the refresh carries its configured timeout | Linux re-arms an existing element only when the written timeout differs from the configured one (`nft_add_set_elem()`, 6.12). LAPI rounds durations to whole seconds and list rows end 24h after a whole-second timestamp, so a later pull often streams the exact value the element was written with: the "re-add" was a silent no-op and the element expired on its old schedule while LAPI held the decision (gb140, 2026-12-14: web's cruzit set at 0 of 13,157; hub's greensnow missing 578; hub's voipbl due to expire 2 h early). The refresh now writes 1 s more than the configured timeout when the two would be equal. | none (the timeout-refresh approach is ours, after PR [#521](https://github.com/crowdsecurity/cs-firewall-bouncer/pull/521)) |
 | test: mock-stream regression harness | `test/serverops/stream_e2e.sh`, which runs the binary end to end against a mock LAPI. | n/a |
 
 Notes:
 
 - The timeout refresh is a plain `add`. On Linux 6.12 (Debian 13, our kernel), re-adding an
-  existing set element updates its timeout. On older kernels, where re-adding does nothing, the
+  existing set element updates its timeout **only if the written timeout differs from the
+  element's configured one**; an equal value is a no-op (google/nftables cannot send an explicit
+  expiration). The fork therefore never writes the configured value back unchanged. On older kernels, where re-adding does nothing, the
   fork behaves like upstream. Permanent (no-timeout) elements are never touched.
 - Overlap caveat (inherited from upstream): an IP held by two origins appears in both sets. When
   one of its decisions is deleted, the stream does not say which set it came from, so the IP is

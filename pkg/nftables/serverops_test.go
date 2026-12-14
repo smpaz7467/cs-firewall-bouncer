@@ -299,3 +299,62 @@ func TestServeropsSingleAddress(t *testing.T) {
 		}
 	}
 }
+
+// TestRefreshTimeout: a refresh must never write the element's configured timeout back unchanged,
+// because the kernel then keeps the old expiry (no root needed).
+func TestRefreshTimeout(t *testing.T) {
+	day := 24 * time.Hour
+
+	cases := []struct {
+		name      string
+		t, stored time.Duration
+		want      time.Duration
+	}{
+		{"no element in the target set", day - 7*time.Second, 0, day - 7*time.Second},
+		{"same whole-second value as stored", day - 7*time.Second, day - 7*time.Second, day - 6*time.Second},
+		{"stored differs by less than 1s", day - 7*time.Second, day - 7*time.Second + 400*time.Millisecond, day - 6*time.Second + 400*time.Millisecond},
+		{"stored 1s shorter: already differs", day - 7*time.Second, day - 8*time.Second, day - 7*time.Second},
+		{"stored 1s longer: already differs", day - 7*time.Second, day - 6*time.Second, day - 7*time.Second},
+		{"first write after a short ban", day, 20 * time.Second, day},
+	}
+
+	for _, c := range cases {
+		got := refreshTimeout(c.t, c.stored)
+		if got != c.want {
+			t.Errorf("%s: refreshTimeout(%s, %s) = %s, want %s", c.name, c.t, c.stored, got, c.want)
+		}
+
+		if c.stored != 0 && got-c.stored > -time.Second && got-c.stored < time.Second {
+			t.Errorf("%s: wrote %s, within 1s of the configured %s: the kernel would not re-arm it", c.name, got, c.stored)
+		}
+
+		if got < c.t {
+			t.Errorf("%s: wrote %s, shorter than the decision's %s", c.name, got, c.t)
+		}
+	}
+}
+
+// TestServeropsRefreshSameTimeout: the next list pull streams the same whole-second duration the
+// element was written with. The refresh must still re-arm the element; before the fix the kernel
+// (6.12+) treated the add as a no-op and the element expired on its old schedule (gb140, 2026-12-14).
+// Takes about a minute: the refresh only happens once the element has run down past refreshSlack.
+func TestServeropsRefreshSameTimeout(t *testing.T) {
+	n := soBackend(t)
+
+	soApply(t, n, []*models.Decision{soDec("10.1.0.9", "Ip", "lists", "firehol_greensnow", "2m0s")}, nil)
+
+	time.Sleep(refreshSlack + 3*time.Second)
+
+	before := soSet(t, "crowdsec-blacklists-lists-firehol_greensnow")["10.1.0.9"]
+	if before.expires > 60*time.Second {
+		t.Fatalf("setup: 10.1.0.9 should have run down below 60s, expires %s", before.expires)
+	}
+
+	// The same decision again, as LAPI streams it after the next pull: exactly 2m0s.
+	soApply(t, n, []*models.Decision{soDec("10.1.0.9", "Ip", "lists", "firehol_greensnow", "2m0s")}, nil)
+
+	after := soSet(t, "crowdsec-blacklists-lists-firehol_greensnow")["10.1.0.9"]
+	if after.expires < 110*time.Second {
+		t.Fatalf("10.1.0.9 was not re-armed: expires %s before, %s after a 2m refresh (kernel kept the old expiry)", before.expires, after.expires)
+	}
+}

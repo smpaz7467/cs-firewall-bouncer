@@ -203,6 +203,27 @@ func shouldAdd(lifetimes map[string]elemLifetime, ip net.IP, t time.Duration) (b
 	return true, true
 }
 
+// refreshTimeout returns the timeout to write for an IP whose element in the target set is
+// configured with stored (0: no element there). Linux re-arms an existing element only when the
+// written timeout differs from the configured one: nft_add_set_elem() in nf_tables_api.c compares
+// them and, when they are equal and no expiration is sent (google/nftables cannot send one), queues
+// no update at all. LAPI rounds durations to whole seconds and a list row ends exactly 24h after
+// a whole-second timestamp, so the same list streamed a day (or a pull) later often carries the
+// very value the element was written with; the "refresh" is then silently dropped and the element
+// expires on its old schedule while LAPI still holds the decision. Writing one second more than the
+// configured timeout always differs from it, and bans for one extra second at most.
+func refreshTimeout(t, stored time.Duration) time.Duration {
+	if stored == 0 {
+		return t
+	}
+
+	if diff := t - stored; diff > -time.Second && diff < time.Second {
+		return stored + time.Second
+	}
+
+	return t
+}
+
 func (n *nft) commitAddedDecisions() error {
 	// An IP that is already in a set is only skipped when the kernel will enforce it at least as
 	// long as the new decision. Skipping it unconditionally (upstream v0.0.38) never extends the
@@ -256,7 +277,8 @@ func (n *nft) commitAddedDecisions() error {
 					ip6[origin] = make([]nftables.SetElement, 0)
 				}
 
-				ip6[origin] = append(ip6[origin], nftables.SetElement{Timeout: t, Key: ip.To16()})
+				timeout := refreshTimeout(t, lifetimes[ip.String()].timeouts[n.v6.setName(origin)])
+				ip6[origin] = append(ip6[origin], nftables.SetElement{Timeout: timeout, Key: ip.To16()})
 
 				if !n.v6.setOnly {
 					err := n.createSetAndRuleForOrigin(n.v6, origin)
@@ -280,7 +302,8 @@ func (n *nft) commitAddedDecisions() error {
 				ip4[origin] = make([]nftables.SetElement, 0)
 			}
 
-			ip4[origin] = append(ip4[origin], nftables.SetElement{Timeout: t, Key: ip.To4()})
+			timeout := refreshTimeout(t, lifetimes[ip.String()].timeouts[n.v4.setName(origin)])
+			ip4[origin] = append(ip4[origin], nftables.SetElement{Timeout: timeout, Key: ip.To4()})
 
 			if !n.v4.setOnly {
 				err := n.createSetAndRuleForOrigin(n.v4, origin)

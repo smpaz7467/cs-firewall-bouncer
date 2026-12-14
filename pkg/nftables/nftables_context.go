@@ -136,6 +136,9 @@ func (c *nftContext) setMembership(members map[string][]*nftables.Set) error {
 type elemLifetime struct {
 	permanent bool          // at least one element carries no timeout
 	remaining time.Duration // longest remaining timeout among the timed elements
+	// timeouts is the configured timeout of the element in each set holding the IP, by set name.
+	// The kernel only re-arms an element whose timeout changes (see refreshTimeout).
+	timeouts map[string]time.Duration
 }
 
 // setLifetimes records, for every IP held by one of this context's sets, the longest time the
@@ -160,6 +163,14 @@ func (c *nftContext) setLifetimes(state map[string]elemLifetime) error {
 				cur.permanent = true
 			case elements[i].Expires > cur.remaining:
 				cur.remaining = elements[i].Expires
+			}
+
+			if elements[i].Timeout != 0 {
+				if cur.timeouts == nil {
+					cur.timeouts = make(map[string]time.Duration)
+				}
+
+				cur.timeouts[set.Name] = elements[i].Timeout
 			}
 
 			state[ip] = cur
@@ -437,15 +448,18 @@ func (c *nftContext) deleteElements(set *nftables.Set, els []nftables.SetElement
 	return nil
 }
 
-func (c *nftContext) addElements(els map[string][]nftables.SetElement) error {
-	var setName string
+// setName is the kernel name of the set that holds origin's elements (keyed as in c.sets).
+func (c *nftContext) setName(origin string) string {
+	if c.setOnly {
+		return c.blacklists
+	}
 
+	return fmt.Sprintf("%s-%s", c.blacklists, origin)
+}
+
+func (c *nftContext) addElements(els map[string][]nftables.SetElement) error {
 	for origin, set := range c.sets {
-		if c.setOnly {
-			setName = c.blacklists
-		} else {
-			setName = fmt.Sprintf("%s-%s", c.blacklists, origin)
-		}
+		setName := c.setName(origin)
 
 		log.Debugf("Using %s as origin | len of IPs: %d | set name is %s", origin, len(els[origin]), setName)
 
