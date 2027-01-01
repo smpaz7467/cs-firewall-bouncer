@@ -35,6 +35,8 @@ type nft struct {
 	DenyLogPrefix     string
 	Hooks             []string
 	skippedRanges     int
+	skippedExpired    int
+	clampedTimeouts   int
 }
 
 func NewNFTables(config *cfg.BouncerConfig) (*nft, error) {
@@ -93,6 +95,8 @@ func (n *nft) reset() {
 	n.decisionsToAdd = make([]*models.Decision, 0)
 	n.decisionsToDelete = make([]*models.Decision, 0)
 	n.skippedRanges = 0
+	n.skippedExpired = 0
+	n.clampedTimeouts = 0
 }
 
 func (n *nft) commitDeletedDecisions() error {
@@ -248,7 +252,10 @@ func (n *nft) commitAddedDecisions() error {
 	for _, decision := range n.decisionsToAdd {
 		ip := net.ParseIP(*decision.Value)
 
-		t, _ := time.ParseDuration(*decision.Duration)
+		t, ok := n.timeoutForAdd(decision, ip)
+		if !ok {
+			continue
+		}
 
 		add, refresh := shouldAdd(lifetimes, ip, t)
 		if !add {
@@ -259,11 +266,7 @@ func (n *nft) commitAddedDecisions() error {
 			refreshed++
 		}
 
-		origin := *decision.Origin
-
-		if origin == "lists" {
-			origin = origin + "-" + *decision.Scenario
-		}
+		origin := originForDecision(decision)
 
 		if strings.Contains(ip.String(), ":") {
 			if n.v6.conn != nil {
@@ -322,11 +325,23 @@ func (n *nft) commitAddedDecisions() error {
 		return err
 	}
 
+	n.logAddedDecisionSummary(refreshed)
+
+	return nil
+}
+
+func (n *nft) logAddedDecisionSummary(refreshed int) {
 	if refreshed > 0 {
 		log.Infof("%d banned IPs re-added with a longer timeout", refreshed)
 	}
 
-	return nil
+	if n.skippedExpired > 0 {
+		log.Infof("%d decisions skipped: duration already expired", n.skippedExpired)
+	}
+
+	if n.clampedTimeouts > 0 {
+		log.Infof("%d decision timeouts clamped to %s", n.clampedTimeouts, nftMaxSetTimeout)
+	}
 }
 
 func (n *nft) Commit() error {
@@ -337,6 +352,45 @@ func (n *nft) Commit() error {
 	}
 
 	return n.commitAddedDecisions()
+}
+
+func originForDecision(decision *models.Decision) string {
+	if *decision.Origin == "lists" {
+		return *decision.Origin + "-" + *decision.Scenario
+	}
+
+	return *decision.Origin
+}
+
+// timeoutForAdd returns the set timeout to write for decision. ok is false when
+// the decision is already expired or its duration cannot be parsed.
+func (n *nft) timeoutForAdd(decision *models.Decision, ip net.IP) (time.Duration, bool) {
+	parsed, err := time.ParseDuration(*decision.Duration)
+	if err != nil {
+		log.Debugf("not adding %s: duration %q is not a valid timeout", ip, *decision.Duration)
+		n.skippedExpired++
+
+		return 0, false
+	}
+
+	t, skip, clamped := sanitizeNftTimeout(parsed)
+	if skip {
+		// LAPI reports remaining duration at send time. A decision that
+		// expires during the startup pull arrives as <= 0. google/nftables
+		// casts Timeout.Milliseconds() to uint64, so a negative value becomes
+		// a huge timeout the kernel rejects with ERANGE, aborting the chunk.
+		log.Debugf("not adding %s: duration %s is already expired", ip, parsed)
+		n.skippedExpired++
+
+		return 0, false
+	}
+
+	if clamped {
+		log.Debugf("clamping timeout for %s from %s to %s: kernel nft set timeout limit", ip, parsed, t)
+		n.clampedTimeouts++
+	}
+
+	return t, true
 }
 
 type tmpDecisions struct {
