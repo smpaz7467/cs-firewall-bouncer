@@ -465,18 +465,60 @@ func (c *nftContext) addElements(els map[string][]nftables.SetElement) error {
 
 		for _, chunk := range slicetools.Chunks(els[origin], chunkSize) {
 			log.Debugf("adding %d ip%s elements to set %s", len(chunk), c.version, setName)
-
-			if err := c.conn.SetAddElements(set, chunk); err != nil {
-				return fmt.Errorf("failed to add ip%s elements to set: %w", c.version, err)
-			}
-
-			if err := c.conn.Flush(); err != nil {
-				return fmt.Errorf("failed to flush ip%s conn: %w", c.version, err)
-			}
+			c.addElementChunk(set, setName, chunk)
 		}
 	}
 
 	return nil
+}
+
+// addElementChunk writes els to set. A failed flush is retried once; if it
+// still fails the chunk is bisected so one bad element cannot drop the rest
+// of the set or the remaining sets. Offending elements are logged at warn.
+func (c *nftContext) addElementChunk(set *nftables.Set, setName string, els []nftables.SetElement) {
+	recoverAddChunk(els, func(chunk []nftables.SetElement) error {
+		if err := c.conn.SetAddElements(set, chunk); err != nil {
+			return fmt.Errorf("failed to add ip%s elements to set: %w", c.version, err)
+		}
+
+		if err := c.conn.Flush(); err != nil {
+			return fmt.Errorf("failed to flush ip%s conn: %w", c.version, err)
+		}
+
+		return nil
+	}, setName, c.version)
+}
+
+// recoverAddChunk tries to add els, retries a failed attempt once, then
+// bisects. tryAdd must be safe to call again after a failure (the nftables
+// conn clears its queued messages on Flush).
+func recoverAddChunk(els []nftables.SetElement, tryAdd func([]nftables.SetElement) error, setName, version string) {
+	if len(els) == 0 {
+		return
+	}
+
+	err := tryAdd(els)
+	if err == nil {
+		return
+	}
+
+	log.Debugf("failed to flush add of %d ip%s elements to set %s, retrying once: %s", len(els), version, setName, err)
+
+	err = tryAdd(els)
+	if err == nil {
+		return
+	}
+
+	if len(els) == 1 {
+		log.Warnf("adding %s to set %s failed: %s", reprIP(els[0].Key), setName, err)
+		return
+	}
+
+	log.Debugf("retry failed for chunk of %d ip%s elements in set %s, bisecting: %s", len(els), version, setName, err)
+
+	mid := len(els) / 2
+	recoverAddChunk(els[:mid], tryAdd, setName, version)
+	recoverAddChunk(els[mid:], tryAdd, setName, version)
 }
 
 func (c *nftContext) shutDown() error {
