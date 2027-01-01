@@ -207,7 +207,14 @@ func TestServeropsTimeoutRefresh(t *testing.T) {
 func TestServeropsPermanentUntouched(t *testing.T) {
 	n := soBackend(t)
 
-	soApply(t, n, []*models.Decision{soDec("10.4.0.1", "Ip", "crowdsec", "manual", "0s")}, nil)
+	// Duration 0s is an expired LAPI remainder, not a permanent ban: the add
+	// path skips it. Install the permanent element with nft so this test still
+	// checks that a later timed decision never rewrites a no-timeout element.
+	soApply(t, n, []*models.Decision{soDec("10.4.0.2", "Ip", "crowdsec", "manual", "1h")}, nil)
+
+	if out, err := exec.Command("nft", "add", "element", "ip", "crowdsec", soLocal, "{ 10.4.0.1 }").CombinedOutput(); err != nil {
+		t.Fatalf("adding permanent element: %v (%s)", err, out)
+	}
 
 	if e, ok := soSet(t, soLocal)["10.4.0.1"]; !ok || e.timeout != 0 {
 		t.Fatalf("10.4.0.1 should start permanent: present %t timeout %s", ok, e.timeout)
